@@ -1,0 +1,68 @@
+version: "3.8"
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: querylab-mysql
+    restart: unless-stopped
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: querylab_root
+      MYSQL_USER: querylab
+      MYSQL_PASSWORD: querylab_pass
+    volumes:
+      - mysql-data:/var/lib/mysql
+      - ./infra/mysql/my.cnf:/etc/mysql/conf.d/my.cnf:ro
+      - ./infra/mysql/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 4G
+        reservations:
+          cpus: "2.0"
+          memory: 4G
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-pquerylab_root"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    networks:
+      - querylab-net
+
+  fastapi-app:
+    build:
+      context: ./fastapi-app
+      dockerfile: Dockerfile
+    container_name: querylab-fastapi
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: "mysql+asyncmy://querylab:querylab_pass@mysql:3306/querylab_fastapi"
+      QUERYLAB_MODE: "${QUERYLAB_MODE:-debug}"
+      UVICORN_WORKERS: 1
+      UVICORN_LOOP: uvloop
+      UVICORN_HTTP: httptools
+      PYTHONDONTWRITEBYTECODE: 1
+    depends_on:
+      mysql:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
+        reservations:
+          cpus: "2.0"
+          memory: 2G
+    networks:
+      - querylab-net
+
+volumes:
+  mysql-data:
+
+networks:
+  querylab-net:
+    driver: bridge
