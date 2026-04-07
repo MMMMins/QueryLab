@@ -16,6 +16,8 @@ ITERATIONS=30
 SCALE=""
 BASE_URL="http://localhost:8000"
 LOAD_TEST=false
+BENCHMARK_PROFILE="standard"
+SUITE="legacy"
 
 # Parse args
 while [[ $# -gt 0 ]]; do
@@ -24,6 +26,8 @@ while [[ $# -gt 0 ]]; do
     --iterations) ITERATIONS="$2"; shift 2 ;;
     --url)      BASE_URL="$2"; shift 2 ;;
     --load-test) LOAD_TEST=true; shift ;;
+    --benchmark-profile) BENCHMARK_PROFILE="$2"; [[ "$2" == "extended" ]] && SUITE="all"; shift 2 ;;
+    --include-new) BENCHMARK_PROFILE="extended"; SUITE="all"; shift ;;
     -h|--help)
       echo "Usage: ./benchmark.sh [OPTIONS]"
       echo ""
@@ -32,8 +36,11 @@ while [[ $# -gt 0 ]]; do
       echo "  --iterations N 측정 반복 횟수 (default: 30)"
       echo "  --url URL      FastAPI 서버 주소 (default: http://localhost:8000)"
       echo "  --load-test    벤치마크 후 k6 동시성 부하 테스트 실행"
+      echo "  --benchmark-profile standard|extended"
+      echo "                standard=기존 6개 기본, extended=신규 4개 포함 상황 fixture"
+      echo "  --include-new  extended profile로 exp-07~10까지 실행"
       echo ""
-      echo "Full scale (100만 건) 기준 약 1시�� 소요"
+      echo "Full scale (100만 건) 기준 약 1시간 소요"
       echo "Small scale 기준 약 5분 소요"
       exit 0 ;;
     *) echo "Unknown option: $1"; exit 1 ;;
@@ -56,6 +63,8 @@ echo -e "${CYAN}=== QueryLab Benchmark ===${NC}"
 echo -e "  Scale:      ${SCALE_LABEL}"
 echo -e "  Iterations: ${ITERATIONS}"
 echo -e "  Server:     ${BASE_URL}"
+echo -e "  Profile:    ${BENCHMARK_PROFILE}"
+echo -e "  Suite:      ${SUITE}"
 echo ""
 
 TOTAL_START=$SECONDS
@@ -64,26 +73,30 @@ TOTAL_START=$SECONDS
 # Phase 1: Uniform
 # ---------------------------------------------------------------------------
 echo -e "${YELLOW}[1/4] Seeding uniform data...${NC}"
-uv run python ../data-seed/generate_data.py --clean --distribution uniform $SCALE
+uv run python ../data-seed/generate_data.py --clean --distribution uniform --benchmark-profile "$BENCHMARK_PROFILE" $SCALE
 
 echo -e "${YELLOW}[2/4] Measuring uniform...${NC}"
 uv run python ../data-seed/benchmark_runner.py \
   --base-url "$BASE_URL" \
   --iterations "$ITERATIONS" \
   --distribution uniform \
+  --benchmark-profile "$BENCHMARK_PROFILE" \
+  --suite "$SUITE" \
   --output-dir ../dashboard/src/data/results
 
 # ---------------------------------------------------------------------------
 # Phase 2: Zipfian
 # ---------------------------------------------------------------------------
 echo -e "${YELLOW}[3/4] Seeding zipfian data...${NC}"
-uv run python ../data-seed/generate_data.py --clean --distribution zipfian $SCALE
+uv run python ../data-seed/generate_data.py --clean --distribution zipfian --benchmark-profile "$BENCHMARK_PROFILE" $SCALE
 
 echo -e "${YELLOW}[4/4] Measuring zipfian...${NC}"
 uv run python ../data-seed/benchmark_runner.py \
   --base-url "$BASE_URL" \
   --iterations "$ITERATIONS" \
   --distribution zipfian \
+  --benchmark-profile "$BENCHMARK_PROFILE" \
+  --suite "$SUITE" \
   --output-dir ../dashboard/src/data/results/zipfian
 
 # 동시성 결과는 분포 무관 — uniform 결과를 zipfian에 복사
