@@ -1,22 +1,26 @@
 """
-6개의 실험 엔드포인트 - 베이스라인(기본) 구현체.
+10개의 실험 엔드포인트 - 베이스라인(기본) 구현체.
 각 엔드포인트는 시간 측정을 위해 elapsed_ms를 반환한다.
 """
 
+import asyncio
+import json
 import re
 import time
 import random
 from decimal import Decimal
-from datetime import datetime
-
-from fastapi import APIRouter, Depends, Query, HTTPException
-from sqlalchemy import select, func, text, update
+from fastapi import APIRouter, Depends, Query, HTTPException, Response
+from sqlalchemy import select, func
+from sqlalchemy.orm import joinedload
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.database import get_db
-from app.models import (
-    Product, Category, Brand, Seller, ProductOption, Review,
-    Member, Order, OrderItem,
+from app.database import (
+    async_session, begin_pool_metrics, end_pool_metrics, get_db,
+    mark_pool_request, snapshot_pool_metrics, POOL_SIZE, POOL_MAX_OVERFLOW,
+)
+from app.models import Product, Category, Brand, Seller, Review
+from app.api.experiment_helpers import (
+    json_safe, ms_since, now_ns, product_card, response_size_bytes, round_ms,
 )
 
 router = APIRouter(prefix="/api/experiments", tags=["experiments"])
@@ -346,3 +350,229 @@ async def reset_stock(
     await db.commit()
 
     return {"product_id": product_id, "stock": stock, "version": 0}
+
+
+# ---------------------------------------------------------------------------
+# 실험 7: 컬럼 프로젝션 (베이스라인 = 전체 ORM 객체 hydrate)
+# ---------------------------------------------------------------------------
+
+@router.get("/projection")
+async def projection_baseline(
+    limit: int = Query(default=5000, ge=1, le=20000),
+    db: AsyncSession = Depends(get_db),
+):
+    start = now_ns()
+
+    query_start = now_ns()
+    result = await db.execute(
+        select(Product)
+        .where(Product.status == "ACTIVE")
+        .order_by(Product.id)
+        .limit(limit)
+    )
+    products = result.scalars().all()
+    query_ms = ms_since(query_start)
+
+    transform_start = now_ns()
+    data = [product_card(p) for p in products]
+    transform_ms = ms_since(transform_start)
+
+    return {
+        "experiment": "projection",
+        "mode": "baseline",
+        "rows": len(data),
+        "selected_columns": "all_product_columns",
+        "query_ms": round_ms(query_ms),
+        "transform_ms": round_ms(transform_ms),
+        "response_bytes": response_size_bytes(data),
+        "elapsed_ms": round_ms(ms_since(start)),
+        "data": data,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 실험 8: 로딩 전략 (베이스라인 = 다중 joinedload)
+# ---------------------------------------------------------------------------
+
+@router.get("/loader-strategy")
+async def loader_strategy_baseline(
+    limit: int = Query(default=200, ge=1, le=500),
+    target_n: int = Query(default=500, ge=1, le=5000),
+    db: AsyncSession = Depends(get_db),
+):
+    start = now_ns()
+
+    query_start = now_ns()
+    result = await db.execute(
+        select(Product)
+        .where(Product.id <= target_n)
+        .options(joinedload(Product.reviews), joinedload(Product.options))
+        .order_by(Product.id)
+        .limit(limit)
+    )
+    products = result.unique().scalars().all()
+    query_ms = ms_since(query_start)
+
+    transform_start = now_ns()
+    items = []
+    total_reviews = 0
+    total_options = 0
+    joined_row_upper_bound = 0
+    for product in products:
+        reviews = product.reviews
+        options = product.options
+        review_count = len(reviews)
+        option_count = len(options)
+        total_reviews += review_count
+        total_options += option_count
+        joined_row_upper_bound += max(1, review_count) * max(1, option_count)
+        items.append({
+            "id": product.id,
+            "name": product.name,
+            "review_count": review_count,
+            "option_count": option_count,
+            "reviews": [{"id": r.id, "rating": r.rating} for r in reviews[:3]],
+            "options": [{"id": o.id, "name": o.option_name, "value": o.option_value} for o in options[:3]],
+        })
+    transform_ms = ms_since(transform_start)
+    selectin_row_count = len(products) + total_reviews + total_options
+
+    return {
+        "experiment": "loader_strategy",
+        "mode": "baseline_joinedload",
+        "products": len(products),
+        "reviews": total_reviews,
+        "options": total_options,
+        "query_count": 1,
+        "joined_row_upper_bound": joined_row_upper_bound,
+        "estimated_joined_rows": joined_row_upper_bound,
+        "selectin_row_count": selectin_row_count,
+        "estimated_selectin_rows": selectin_row_count,
+        "query_ms": round_ms(query_ms),
+        "transform_ms": round_ms(transform_ms),
+        "elapsed_ms": round_ms(ms_since(start)),
+        "data": items,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 실험 9: 커넥션 풀 점유 (베이스라인 = 후처리 중 커넥션 점유)
+# ---------------------------------------------------------------------------
+
+@router.get("/pool-pressure")
+async def pool_pressure_baseline(
+    rows: int = Query(default=100, ge=1, le=1000),
+    post_ms: int = Query(default=80, ge=0, le=1000),
+):
+    start = now_ns()
+    token, pool_metrics = begin_pool_metrics()
+    data = []
+    db_ms = 0.0
+    post_process_ms = 0.0
+    try:
+        async with async_session() as db:
+            db_start = now_ns()
+            mark_pool_request()
+            result = await db.execute(
+                select(Product.id, Product.name, Product.price)
+                .order_by(Product.id)
+                .limit(rows)
+            )
+            data = [
+                {"id": r.id, "name": r.name, "price": float(r.price)}
+                for r in result.all()
+            ]
+            db_ms = ms_since(db_start)
+
+            post_start = now_ns()
+            await asyncio.sleep(post_ms / 1000)
+            checksum = sum(item["id"] for item in data)
+            post_process_ms = ms_since(post_start)
+        pool_snapshot = snapshot_pool_metrics(pool_metrics)
+    finally:
+        end_pool_metrics(token)
+
+    return {
+        "experiment": "pool_pressure",
+        "mode": "baseline_hold_connection",
+        "rows": len(data),
+        "checksum": checksum if data else 0,
+        "db_ms": round_ms(db_ms),
+        "post_process_ms": round_ms(post_process_ms),
+        "elapsed_ms": round_ms(ms_since(start)),
+        "pool_size": POOL_SIZE,
+        "max_overflow": POOL_MAX_OVERFLOW,
+        **pool_snapshot,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 실험 10: 직렬화 비용 경계 (베이스라인 = 전체 ORM 객체 기반 payload)
+# ---------------------------------------------------------------------------
+
+@router.get("/serialization")
+async def serialization_baseline(
+    rows: int = Query(default=5000, ge=1, le=20000),
+    shape: str = Query(default="flat", pattern="^(flat|nested)$"),
+    db: AsyncSession = Depends(get_db),
+):
+    start = now_ns()
+
+    query_start = now_ns()
+    stmt = select(Product).where(Product.status == "ACTIVE").order_by(Product.id).limit(rows)
+    if shape == "nested":
+        stmt = stmt.options(joinedload(Product.options), joinedload(Product.reviews))
+    result = await db.execute(stmt)
+    products = result.unique().scalars().all() if shape == "nested" else result.scalars().all()
+    query_ms = ms_since(query_start)
+
+    transform_start = now_ns()
+    if shape == "nested":
+        data = [
+            {
+                **product_card(product),
+                "options": [
+                    {"id": option.id, "name": option.option_name, "value": option.option_value}
+                    for option in product.options[:3]
+                ],
+                "reviews": [
+                    {"id": review.id, "rating": review.rating, "created_at": review.created_at}
+                    for review in product.reviews[:3]
+                ],
+            }
+            for product in products
+        ]
+    else:
+        data = [
+            {
+                **product_card(product),
+                "status": product.status,
+                "stock": product.stock,
+                "sales_count": product.sales_count,
+                "description": product.description,
+                "created_at": product.created_at,
+            }
+            for product in products
+        ]
+    transform_ms = ms_since(transform_start)
+
+    payload = {
+        "experiment": "serialization",
+        "mode": "baseline_orm_payload",
+        "rows": len(data),
+        "shape": shape,
+        "data": data,
+    }
+    serialize_start = now_ns()
+    body = json.dumps(payload, ensure_ascii=False, default=json_safe, separators=(",", ":")).encode("utf-8")
+    serialize_ms = ms_since(serialize_start)
+    elapsed_ms = ms_since(start)
+
+    headers = {
+        "X-QueryLab-Query-Ms": str(round_ms(query_ms)),
+        "X-QueryLab-Transform-Ms": str(round_ms(transform_ms)),
+        "X-QueryLab-Serialize-Ms": str(round_ms(serialize_ms)),
+        "X-QueryLab-Payload-Bytes": str(len(body)),
+        "X-QueryLab-Elapsed-Ms": str(round_ms(elapsed_ms)),
+    }
+    return Response(content=body, media_type="application/json", headers=headers)
