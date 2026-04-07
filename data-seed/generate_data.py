@@ -8,7 +8,6 @@ QueryLab 시드 데이터 생성기
 import argparse
 import random
 import time
-import math
 from datetime import datetime, timedelta
 from decimal import Decimal
 
@@ -30,6 +29,10 @@ def parse_args():
     parser.add_argument(
         "--distribution", choices=["uniform", "zipfian"], default="uniform",
         help="데이터 분포 (기본값: uniform)",
+    )
+    parser.add_argument(
+        "--benchmark-profile", choices=["standard", "extended"], default="standard",
+        help="벤치마크 데이터 상황 프로필 (기본값: standard)",
     )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=3306)
@@ -62,6 +65,33 @@ SMALL_SCALE = {k: max(v // 100, 2) for k, v in FULL_SCALE.items()}
 SMALL_SCALE["seller_regions"] = 5
 SMALL_SCALE["categories"] = 20
 SMALL_SCALE["brands"] = 10
+
+
+def is_small_scale(scale):
+    return scale["products"] <= SMALL_SCALE["products"]
+
+
+def extended_profile_config(scale, profile):
+    """Return deterministic fixture settings for new QueryLab experiments."""
+    small = is_small_scale(scale)
+    target_products = min(200 if small else 500, scale["products"])
+    return {
+        "enabled": profile == "extended",
+        "target_products": target_products,
+        "reviews_per_target": 50,
+        "options_per_target": 15,
+        "description_min": 256 if small else 512,
+        "description_max": 1024 if small else 2048,
+    }
+
+
+def make_description(product_index, profile_cfg):
+    if not profile_cfg["enabled"] or product_index % 3 != 0:
+        return None
+    span = profile_cfg["description_max"] - profile_cfg["description_min"]
+    target_len = profile_cfg["description_min"] + (product_index * 37) % max(span, 1)
+    seed = f"상품 {product_index} 상세 설명 성능 측정 payload "
+    return (seed * ((target_len // len(seed)) + 1))[:target_len]
 
 
 # ---------------------------------------------------------------------------
@@ -157,7 +187,7 @@ def gen_members(scale, rng):
     return rows
 
 
-def gen_products(scale, rng, distribution, np_rng):
+def gen_products(scale, rng, distribution, np_rng, benchmark_profile="standard"):
     rows = []
     max_cat = scale["categories"]
     max_brand = scale["brands"]
@@ -175,26 +205,30 @@ def gen_products(scale, rng, distribution, np_rng):
 
     statuses = ["ACTIVE"] * 85 + ["INACTIVE"] * 10 + ["SOLD_OUT"] * 5
     base_date = datetime(2023, 1, 1)
+    profile_cfg = extended_profile_config(scale, benchmark_profile)
 
     for i in range(n):
         name = f"상품_{i:08d}"
         price = round(rng.uniform(1000, 500000), 2)
         discount = round(price * rng.uniform(0.7, 0.95), 2) if rng.random() > 0.5 else None
         stock = rng.randint(0, 1000)
-        status = rng.choice(statuses)
+        # Extended profile reserves first target products for deterministic high-fanout tests.
+        is_target = profile_cfg["enabled"] and i < profile_cfg["target_products"]
+        status = "ACTIVE" if is_target else rng.choice(statuses)
         avg_rating = round(rng.uniform(1.0, 5.0), 2)
-        review_count = rng.randint(0, 100)
+        review_count = profile_cfg["reviews_per_target"] if is_target else rng.randint(0, 100)
         sales_count = rng.randint(0, 10000)
         created = base_date + timedelta(days=rng.randint(0, 730))
+        description = make_description(i, profile_cfg)
         rows.append((
-            name, None, price, discount, stock, status,
+            name, description, price, discount, stock, status,
             cat_ids[i], brand_ids[i], seller_ids[i],
             avg_rating, review_count, sales_count, created, created, 0,
         ))
     return rows
 
 
-def gen_product_options(scale, rng):
+def gen_product_options(scale, rng, benchmark_profile="standard"):
     rows = []
     option_names = ["색상", "사이즈", "재질"]
     color_vals = ["빨강", "파랑", "검정", "흰색", "회색"]
@@ -204,9 +238,10 @@ def gen_product_options(scale, rng):
 
     n_products = scale["products"]
     opts_per = scale["options_per_product"]
+    profile_cfg = extended_profile_config(scale, benchmark_profile)
 
     for pid in range(1, n_products + 1):
-        n_opts = rng.randint(1, opts_per)
+        n_opts = profile_cfg["options_per_target"] if profile_cfg["enabled"] and pid <= profile_cfg["target_products"] else rng.randint(1, opts_per)
         for j in range(n_opts):
             oname = option_names[j % 3]
             ovalue = rng.choice(val_map[j % 3])
@@ -216,15 +251,16 @@ def gen_product_options(scale, rng):
     return rows
 
 
-def gen_reviews(scale, rng, distribution, np_rng):
+def gen_reviews(scale, rng, distribution, np_rng, benchmark_profile="standard"):
     rows = []
     n_products = scale["products"]
     n_members = scale["members"]
     reviews_per = scale["reviews_per_product"]
     base_date = datetime(2023, 6, 1)
+    profile_cfg = extended_profile_config(scale, benchmark_profile)
 
     for pid in range(1, n_products + 1):
-        n_reviews = rng.randint(0, reviews_per)
+        n_reviews = profile_cfg["reviews_per_target"] if profile_cfg["enabled"] and pid <= profile_cfg["target_products"] else rng.randint(0, reviews_per)
         for _ in range(n_reviews):
             if distribution == "zipfian":
                 mid = min(zipfian_choices(1, n_members, np_rng)[0], n_members)
@@ -335,6 +371,21 @@ async def main():
     print(f"=== QueryLab Seed Generator ===")
     print(f"Scale: {'SMALL (1/100)' if args.small else 'FULL'}")
     print(f"Distribution: {args.distribution}")
+    print(f"Benchmark profile: {args.benchmark_profile}")
+    if args.benchmark_profile == "extended":
+        profile_cfg = extended_profile_config(scale, args.benchmark_profile)
+        description_count = (scale["products"] + 2) // 3
+        review_fixture_count = profile_cfg["target_products"] * profile_cfg["reviews_per_target"]
+        option_fixture_count = profile_cfg["target_products"] * profile_cfg["options_per_target"]
+        print(
+            "Extended fixtures: "
+            f"target_products={profile_cfg['target_products']}, "
+            f"reviews_per_target={profile_cfg['reviews_per_target']}, "
+            f"options_per_target={profile_cfg['options_per_target']}, "
+            f"description_count={description_count}, "
+            f"review_fixture_count={review_fixture_count}, "
+            f"option_fixture_count={option_fixture_count}"
+        )
     print(f"Seed: {args.seed}")
     print(f"Target: {args.host}:{args.port}/{args.database}")
     print()
@@ -381,11 +432,11 @@ async def main():
                 "name", "description", "price", "discount_price", "stock", "status",
                 "category_id", "brand_id", "seller_id",
                 "avg_rating", "review_count", "sales_count", "created_at", "updated_at", "version",
-            ], lambda: gen_products(scale, rng, args.distribution, np_rng)),
+            ], lambda: gen_products(scale, rng, args.distribution, np_rng, args.benchmark_profile)),
             ("product_options", ["product_id", "option_name", "option_value", "additional_price", "stock"],
-             lambda: gen_product_options(scale, rng)),
+             lambda: gen_product_options(scale, rng, args.benchmark_profile)),
             ("reviews", ["product_id", "member_id", "rating", "content", "created_at"],
-             lambda: gen_reviews(scale, rng, args.distribution, np_rng)),
+             lambda: gen_reviews(scale, rng, args.distribution, np_rng, args.benchmark_profile)),
         ]
 
         for table, columns, gen_fn in steps:
